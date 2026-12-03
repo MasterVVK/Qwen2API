@@ -477,8 +477,11 @@ function createDriver(a) {
     // A generated image takes ~2 min; past this the account is stuck, so fail over instead of riding the
     // 50-min text timeout (25.11 an image request hung 50 min and came back empty).
     const IMAGE_TIMEOUT_MS = Number(process.env.BC_IMAGE_TIMEOUT_MS || 5 * 60 * 1000)
+    // How long to keep re-reading the original while only the UI thumbnail loads, before failing over.
+    const IMAGE_THUMB_GRACE_MS = Number(process.env.BC_IMAGE_THUMB_GRACE_MS || 2 * 60 * 1000)
     async function readImage() {
         const t0 = Date.now()
+        let thumbSince = 0
         while (Date.now() - t0 < IMAGE_TIMEOUT_MS) {
             await sleep(4000)
             if (await captcha.isCaptcha(a.client)) await ensureNoCaptcha()
@@ -494,15 +497,17 @@ function createDriver(a) {
                 const i=im[im.length-1]; if(!i) return null;
                 const u=new URL(i.src,location.href); u.searchParams.delete("x-oss-process");
                 const read=async src=>{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),60000);try{const r=await fetch(src,{signal:ctl.signal});if(!r.ok)return null;const blob=await r.blob();const bmp=await createImageBitmap(blob).catch(()=>null);const data=await new Promise(res=>{const fr=new FileReader();fr.onload=()=>res(String(fr.result));fr.onerror=()=>res("");fr.readAsDataURL(blob);});const m=data.match(/^data:([^;,]+);base64,(.*)$/);if(!m)return null;return {src,mime:m[1],b64:m[2],w:bmp?bmp.width:0,h:bmp?bmp.height:0};}catch(e){return null}finally{clearTimeout(tm)}};
-                const full=await read(u.toString());
-                if(full) return full;
-                const thumb=await read(i.src);
-                return thumb?Object.assign(thumb,{thumb:true}):{src:u.toString(),w:i.naturalWidth,h:i.naturalHeight,thumb:true};
+                return (await read(u.toString()))||{src:u.toString(),w:i.naturalWidth,h:i.naturalHeight,thumb:true};
             })()` }).then(r => r.result.value), 90000)
-            if (r) {
-                dlog(`image: ${r.w}x${r.h}${r.thumb ? ' (THUMBNAIL — original did not load)' : ' (full-res)'}${r.b64 ? `, ${Math.round(r.b64.length * 3 / 4 / 1024)}KB bytes` : ', no bytes'}`)
+            if (!r) continue
+            if (!r.thumb) {
+                dlog(`image: ${r.w}x${r.h} (full-res)${r.b64 ? `, ${Math.round(r.b64.length * 3 / 4 / 1024)}KB bytes` : ', no bytes'}`)
                 return r
             }
+            // Only the UI thumbnail loads. Returning it as a success handed a 16:9 request an 806x450 image
+            // (01.12), so keep re-reading the original for a while, then fail over to another account.
+            if (!thumbSince) { thumbSince = Date.now(); dlog(`image: only the ${r.w}x${r.h} thumbnail loads — retrying the original`) }
+            if (Date.now() - thumbSince > IMAGE_THUMB_GRACE_MS) throw new Error('image_thumbnail_only')
         }
         throw new Error('image_timeout')
     }
@@ -596,7 +601,7 @@ async function withAccount(fn, label) {
             if (e.message === 'usage_limit') { coolAccount(a, 14 * 3600 * 1000, 'usage_limit'); continue }
             // Image failures say nothing about the account's text quota: skip images on it, keep it for text.
             if (e.message === 'image_limit') { skipModel(a, label, 14 * 3600 * 1000, e.message); continue }
-            if (e.message === 'create_image_not_found' || e.message === 'image_timeout') { skipModel(a, label, 30 * 60 * 1000, e.message); continue }
+            if (e.message === 'create_image_not_found' || e.message === 'image_timeout' || e.message === 'image_thumbnail_only') { skipModel(a, label, 30 * 60 * 1000, e.message); continue }
             if (e.message === 'model_unavailable') { skipModel(a, label, 30 * 60 * 1000, e.message); continue }
             if (e.message === 'send_blocked') { skipModel(a, label, 20 * 60 * 1000, e.message); continue }
             // upstream_unreachable = this account's proxy/internet is down. Each account has its OWN
