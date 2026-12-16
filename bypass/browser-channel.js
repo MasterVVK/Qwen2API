@@ -30,6 +30,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms))
 // un-timed await left an account "busy" for 3 days (acc4-qoder, 13–16.12.2026) with nothing in the log.
 const withTimeout = (p, ms, msg = 'eval_timeout') => Promise.race([p, sleep(ms).then(() => { throw new Error(msg) })])
 const CAPTCHA_SOLVE_TIMEOUT_MS = 15 * 60 * 1000
+// How long a request may wait for a free account before giving up (kept under qwen2api's 25-min
+// upstream timeout, so the caller gets a clear 503 instead of its own timeout).
+const QUEUE_TTL_MS = Number(process.env.BC_QUEUE_TTL_MS || 20 * 60 * 1000)
 const log = (...a) => console.log(new Date().toISOString(), '[bc]', ...a)
 
 // ── account pool ──
@@ -583,8 +586,13 @@ function pickFree(tried, label) {
     free.sort((x, y) => x.lastUsed - y.lastUsed)   // least-recently-used first
     return free[0] || null
 }
-async function acquireAccount(tried, label) {
+async function acquireAccount(tried, label, isGone) {
+    const waitStart = Date.now()
     for (;;) {
+        // A caller that gave up (qwen2api drops the connection after its 25-min timeout) must not stay
+        // queued: once quota returned, such requests used to run anyway and burn it (≈28 answers on 15.12).
+        if (isGone()) throw new Error('client_gone')
+        if (Date.now() - waitStart > QUEUE_TTL_MS) throw new Error('queue_timeout')
         const a = pickFree(tried, label)
         if (a) { a.busy = true; a.lastUsed = Date.now(); return a }
         // none free right now: wait only if some not-yet-tried account is busy (will free up) and could
@@ -595,11 +603,11 @@ async function acquireAccount(tried, label) {
     }
 }
 // label = the requested model's picker label; omit it for requests that don't pick a model (images).
-async function withAccount(fn, label) {
+async function withAccount(fn, label, isGone = () => false) {
     const tried = new Set()
     let lastErr
     for (let i = 0; i < POOL.length; i++) {
-        const a = await acquireAccount(tried, label)
+        const a = await acquireAccount(tried, label, isGone)
         if (!a) break
         tried.add(a)
         if (POOL.length > 1) log(`using account ${a.name} (cdp ${a.cdpPort})`)
@@ -682,8 +690,10 @@ const server = http.createServer((req, res) => {
             // Qwen may return poisoned text (look-alike letters + invisible characters) — see sanitize-text.js.
             // Streamed deltas are cleaned a complete line at a time, so the stream equals the cleaned text.
             const cleanStream = createLineSanitizer(send)
+            let clientGone = false
+            res.on('close', () => { if (!res.writableFinished) clientGone = true })
             try {
-                const raw = await withAccount((drv, a) => { usedEmail = a.email || ''; return drv.runViaUI(body, cleanStream.push) }, label)
+                const raw = await withAccount((drv, a) => { usedEmail = a.email || ''; return drv.runViaUI(body, cleanStream.push) }, label, () => clientGone)
                 cleanStream.flush()
                 const clean = sanitizeText(raw)
                 const text = clean.text
@@ -704,10 +714,12 @@ const server = http.createServer((req, res) => {
                 log('error:', e.message)
                 const blocked = e.message === 'content_filter'
                 const unreachable = e.message === 'upstream_unreachable'
-                const code = blocked ? 400 : unreachable ? 503 : 502
+                const queueTimeout = e.message === 'queue_timeout'
+                const code = blocked ? 400 : unreachable || queueTimeout ? 503 : 502
                 const errMsg = blocked ? 'PROHIBITED_CONTENT: qwen content moderation blocked this input after retries'
-                    : unreachable ? 'upstream unreachable: proxy/internet down (retry)' : e.message
-                const type = blocked ? 'content_filter' : unreachable ? 'service_unavailable' : 'browser_channel_error'
+                    : unreachable ? 'upstream unreachable: proxy/internet down (retry)'
+                    : queueTimeout ? `no free account within ${Math.round(QUEUE_TTL_MS / 60000)} min (retry)` : e.message
+                const type = blocked ? 'content_filter' : unreachable || queueTimeout ? 'service_unavailable' : 'browser_channel_error'
                 try {
                     if (wantStream) { streamHead(); res.write(`data: ${JSON.stringify({ error: { message: errMsg, type } })}\n\n`); res.end() }
                     else { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: { message: errMsg, type } })) }
@@ -747,8 +759,10 @@ const server = http.createServer((req, res) => {
         const chunks = []; req.on('data', d => chunks.push(d))
         req.on('end', async () => {
             let body; try { body = JSON.parse(Buffer.concat(chunks).toString() || '{}') } catch (e) { res.writeHead(400); return res.end('bad json') }
+            let clientGone = false
+            res.on('close', () => { if (!res.writableFinished) clientGone = true })
             try {
-                const img = await withAccount((drv) => drv.generateImage({ content: body.prompt || body.content, ratio: body.ratio }), IMAGE_LABEL)
+                const img = await withAccount((drv) => drv.generateImage({ content: body.prompt || body.content, ratio: body.ratio }), IMAGE_LABEL, () => clientGone)
                 res.writeHead(200, { 'Content-Type': 'application/json' })
                 res.end(JSON.stringify({ url: img.src, width: img.w, height: img.h, mime: img.mime || null, b64: img.b64 || null, thumbnail: Boolean(img.thumb) }))
                 log(`image done: ${img.w}x${img.h}${img.b64 ? ' +bytes' : ''}`)
