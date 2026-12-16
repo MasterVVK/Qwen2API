@@ -20,6 +20,7 @@ const path = require('path')
 const { execFileSync } = require('child_process')
 const CDP = require('chrome-remote-interface')
 const captcha = require('./captcha-solve')
+const { sanitizeText, createLineSanitizer } = require('./sanitize-text')
 
 const DEFAULT_CTR = process.env.SOLVER_CTR || 'qwen2api-chrome-solver'
 const LISTEN = Number(process.env.BROWSER_CHANNEL_PORT || 9100)
@@ -671,8 +672,15 @@ const server = http.createServer((req, res) => {
             let usedEmail = '', headDone = false
             const streamHead = () => { if (!headDone) { headDone = true; res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'x-pool-email': usedEmail }) } }
             const send = c => { if (wantStream) { streamHead(); if (c) res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: body.model, choices: [{ index: 0, delta: { content: c }, finish_reason: null }] })}\n\n`) } }
+            // Qwen may return poisoned text (look-alike letters + invisible characters) — see sanitize-text.js.
+            // Streamed deltas are cleaned a complete line at a time, so the stream equals the cleaned text.
+            const cleanStream = createLineSanitizer(send)
             try {
-                const text = await withAccount((drv, a) => { usedEmail = a.email || ''; return drv.runViaUI(body, send) }, label)
+                const raw = await withAccount((drv, a) => { usedEmail = a.email || ''; return drv.runViaUI(body, cleanStream.push) }, label)
+                cleanStream.flush()
+                const clean = sanitizeText(raw)
+                const text = clean.text
+                if (clean.invisible || clean.lookalike) log(`sanitized: ${clean.invisible} invisible, ${clean.lookalike} look-alike letters [${usedEmail || '?'}]`)
                 // incomplete = an open <think> survives after removing balanced <think>…</think>
                 // blocks → reasoning never reached an answer (mid-think read or thinking-cap spiral).
                 // Don't pass it off as finish_reason:'stop' (a false success) — signal truncation
