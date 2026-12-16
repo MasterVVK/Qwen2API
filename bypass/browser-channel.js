@@ -26,6 +26,10 @@ const DEFAULT_CTR = process.env.SOLVER_CTR || 'qwen2api-chrome-solver'
 const LISTEN = Number(process.env.BROWSER_CHANNEL_PORT || 9100)
 const RESP_TIMEOUT_MS = Number(process.env.BC_RESP_TIMEOUT_MS || 50 * 60 * 1000) // qwen3.7-max thinks 10-15 min
 const sleep = ms => new Promise(r => setTimeout(r, ms))
+// Every CDP call on the request path needs a deadline: a frozen Chromium never answers, and one
+// un-timed await left an account "busy" for 3 days (acc4-qoder, 13–16.12.2026) with nothing in the log.
+const withTimeout = (p, ms, msg = 'eval_timeout') => Promise.race([p, sleep(ms).then(() => { throw new Error(msg) })])
+const CAPTCHA_SOLVE_TIMEOUT_MS = 15 * 60 * 1000
 const log = (...a) => console.log(new Date().toISOString(), '[bc]', ...a)
 
 // ── account pool ──
@@ -185,7 +189,11 @@ function createDriver(a) {
     async function getClient() {
         if (a.client) { try { await Promise.race([a.client.Runtime.evaluate({ expression: '1' }), sleep(8000).then(() => { throw new Error('eval_timeout') })]); return a.client } catch (e) { try { await a.client.close() } catch (_) {} a.client = null; a.off = null } }
         ensureSocat(a.ctr, a.cdpPort, a.dbg)
-        for (let i = 0; i < 50 && !a.client; i++) { try { a.client = await CDP({ host: '127.0.0.1', port: a.cdpPort }) } catch (e) { await sleep(300) } }
+        // a refused connection is retried quickly; a connection that hangs means a frozen browser — stop at once
+        for (let i = 0; i < 50 && !a.client; i++) {
+            try { a.client = await withTimeout(CDP({ host: '127.0.0.1', port: a.cdpPort }), 15000) }
+            catch (e) { if (e.message === 'eval_timeout') break; await sleep(300) }
+        }
         if (!a.client) throw new Error('CDP connect failed')
         dlog('CDP connected (read-only)')
         return a.client
@@ -193,7 +201,6 @@ function createDriver(a) {
     // CDP evals are wrapped in a 30s timeout: a hung Runtime.evaluate (dead socat/CDP) must NOT
     // freeze readResponse forever (that defeats RESP_TIMEOUT). On timeout we throw eval_timeout,
     // which withAccount treats as an account-level failure → cool + failover.
-    const withTimeout = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new Error('eval_timeout') })])
     const ev = expr => withTimeout(a.client.Runtime.evaluate({ returnByValue: true, expression: expr }).then(r => r.result.value), 30000)
     const evA = expr => withTimeout(a.client.Runtime.evaluate({ returnByValue: true, awaitPromise: true, expression: expr }).then(r => r.result.value), 30000)
 
@@ -224,9 +231,9 @@ function createDriver(a) {
     }
 
     async function ensureNoCaptcha() {
-        if (!(await captcha.isCaptcha(a.client))) return true
+        if (!(await withTimeout(captcha.isCaptcha(a.client), 30000))) return true
         dlog('WAF captcha appeared — auto-solving (retries)...')
-        const ok = await captcha.solve(a.client, { maxTries: 25, offset: a.off, ctr: a.ctr, disp: a.disp, log: m => dlog('  captcha:', m) })
+        const ok = await withTimeout(captcha.solve(a.client, { maxTries: 25, offset: a.off, ctr: a.ctr, disp: a.disp, log: m => dlog('  captcha:', m) }), CAPTCHA_SOLVE_TIMEOUT_MS)
         dlog(ok ? 'captcha cleared' : 'captcha NOT cleared after retries')
         return ok
     }
@@ -398,7 +405,7 @@ function createDriver(a) {
         const t0 = Date.now()
         while (Date.now() - t0 < RESP_TIMEOUT_MS) {
             await sleep(3000)
-            if (await captcha.isCaptcha(a.client)) { await ensureNoCaptcha() }
+            if (await withTimeout(captcha.isCaptcha(a.client), 30000)) { await ensureNoCaptcha() }
             const st = await ev(`(()=>{const b=document.body.innerText||"";const m=[...document.querySelectorAll(".response-message-content")].map(e=>e.innerText.trim()).filter(Boolean);const generating=!!document.querySelector("[class*=icon-stop],[class*=stop-icon],[class*=stopButton]");const err=/Oops! There was an issue|unexpected error occurred|Content Security Warning|inappropriate content|出错了|网络错误/i.test(b);const contentBlock=/Content Security Warning|inappropriate content|内容安全|违规内容/i.test(b);return {text:m[m.length-1]||"",generating,err,contentBlock};})()`)
             const t = st.text
             if (t.length > last.length && onDelta) onDelta(t.slice(last.length))
@@ -485,7 +492,7 @@ function createDriver(a) {
         let thumbSince = 0
         while (Date.now() - t0 < IMAGE_TIMEOUT_MS) {
             await sleep(4000)
-            if (await captcha.isCaptcha(a.client)) await ensureNoCaptcha()
+            if (await withTimeout(captcha.isCaptcha(a.client), 30000)) await ensureNoCaptcha()
             if (await ev(`/daily usage limit|usage limit\\. Please wait/i.test(document.body.innerText||"")`).catch(() => false)) throw new Error('image_limit')
             if (await ev(`/Oops! There was an issue|Content Security Warning|inappropriate content/i.test(document.body.innerText||"")`).catch(() => false)) throw new Error('qwen_error')
             // The UI shows a thumbnail (x-oss-process=image/resize…); the original is the same URL without
@@ -618,7 +625,7 @@ async function withAccount(fn, label) {
             if (e.message === 'eval_timeout') {
                 a.evalTO = (a.evalTO || 0) + 1
                 coolAccount(a, 5 * 60 * 1000, 'eval_timeout')
-                if (a.evalTO >= 2) { try { await recreateTab(a) } catch (re) { log(`account ${a.name} recreateTab failed: ${re.message}`) } a.evalTO = 0 }
+                if (a.evalTO >= 2) { try { await withTimeout(recreateTab(a), 30000, 'recreateTab timeout') } catch (re) { log(`account ${a.name} recreateTab failed: ${re.message}`) } a.evalTO = 0 }
                 continue
             }
             // drive_failed = page loaded but UI unusable (SPA rendered blank / no textarea / model picker never
@@ -631,7 +638,7 @@ async function withAccount(fn, label) {
                 a.driveFail = (a.driveFail || 0) + 1
                 coolAccount(a, 5 * 60 * 1000, 'drive_failed')
                 const rtToday = a.reqDay === new Date().toISOString().slice(0, 10) ? a.reqToday : 0
-                if (a.driveFail >= 3 && rtToday < DAILY_CAP * 0.85) { try { await recreateTab(a) } catch (re) { log(`account ${a.name} recreateTab (drive_failed) failed: ${re.message}`) } a.driveFail = 0 }
+                if (a.driveFail >= 3 && rtToday < DAILY_CAP * 0.85) { try { await withTimeout(recreateTab(a), 30000, 'recreateTab timeout') } catch (re) { log(`account ${a.name} recreateTab (drive_failed) failed: ${re.message}`) } a.driveFail = 0 }
                 continue
             }
             if (['CDP connect failed', 'completion_stalled', 'qwen_error', 'upstream_unreachable'].includes(e.message)) { coolAccount(a, 5 * 60 * 1000, e.message); continue }
